@@ -4,6 +4,12 @@
   "description": "Do what you want.",
   "url": "https://photos.hyoban.cc",
   "accentColor": "#007bff",
+  "viewer": {
+    "regions": {
+      "accentSource": "system",
+      "labelPlacement": "edge"
+    }
+  },
   "author": {
     "name": "Stephen Zhou",
     "url": "https://hyoban.cc",
@@ -38,5 +44,8 @@
       "code": "xxxxxxxxxxxxxx",
       "icon": "https://example.com/beian.png"
     }
+  },
+  "telemetry": {
+    "vibeloft": true
   }
 }

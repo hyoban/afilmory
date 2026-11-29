@@ -7,56 +7,69 @@ import { DbAccessor } from '@core/database/database.provider'
 import { AllowPlaceholderTenant } from '@core/decorators/allow-placeholder.decorator'
 import { SkipTenantGuard } from '@core/decorators/skip-tenant.decorator'
 import { BizException, ErrorCode } from '@core/errors'
-import { RoleBit, Roles } from '@core/guards/roles.decorator'
+import { PlatformRoles, RequireAuth, TenantRoles } from '@core/guards/roles.decorator'
 import { BypassResponseTransform } from '@core/interceptors/response-transform.decorator'
 import { SystemSettingService } from '@core/modules/configuration/system-setting/system-setting.service'
-import { Body, ContextParam, Controller, Get, HttpContext, Post } from '@tsuki-hono/common'
+import { Body, ContextParam, Controller, createLogger, Get, HttpContext, Post } from '@tsuki-hono/common'
 import { freshSessionMiddleware } from 'better-auth/api'
 import { eq } from 'drizzle-orm'
 import type { Context } from 'hono'
 
 import { getTenantContext, isPlaceholderTenantContext } from '../tenant/tenant.context'
-import { TenantService } from '../tenant/tenant.service'
 import type { TenantRecord } from '../tenant/tenant.types'
-import type { SocialProvidersConfig } from './auth.config'
-import { AuthProvider } from './auth.provider'
+import { AuthProvider, MOBILE_AUTH_BROKER_SLUG } from './auth.provider'
 import { AuthRegistrationService } from './auth-registration.service'
+import {
+  buildNativeOAuthCallbackUrl,
+  parseNativeOAuthCallbackTarget,
+  readNativeOAuthError,
+} from './native-oauth.callback'
+import { WorkspaceMembershipService } from './workspace-membership.service'
 
-const SOCIAL_PROVIDER_METADATA: Record<string, { name: string; icon: string }> = {
+const logger = createLogger('AuthController')
+
+const SOCIAL_PROVIDER_METADATA: Record<string, { name: string, icon: string }> = {
   google: {
     name: 'Google',
-    icon: 'i-simple-icons-google',
+    icon: 'i-logos-google-icon',
   },
   github: {
     name: 'GitHub',
-    icon: 'i-simple-icons-github',
+    icon: 'i-logos-github-icon',
+  },
+  apple: {
+    name: 'Apple',
+    icon: 'i-simple-icons-apple',
   },
 }
 
-function resolveSocialProviderMetadata(id: string): { name: string; icon: string } {
+const PROVIDER_ID_SEPARATOR_PATTERN = /[-_]/g
+const PROVIDER_ID_WORD_START_PATTERN = /\b\w/g
+
+function resolveSocialProviderMetadata(id: string): { name: string, icon: string } {
   const metadata = SOCIAL_PROVIDER_METADATA[id]
   if (metadata) {
     return metadata
   }
-  const formattedId = id.replaceAll(/[-_]/g, ' ').replaceAll(/\b\w/g, (match) => match.toUpperCase())
+  const formattedId = id
+    .replaceAll(PROVIDER_ID_SEPARATOR_PATTERN, ' ')
+    .replaceAll(PROVIDER_ID_WORD_START_PATTERN, match => match.toUpperCase())
   return {
     name: formattedId.trim() || id,
     icon: 'i-mingcute-earth-2-line',
   }
 }
 
-function buildProviderResponse(socialProviders: SocialProvidersConfig) {
-  return Object.entries(socialProviders)
-    .filter(([, config]) => Boolean(config))
-    .map(([id]) => {
-      const metadata = resolveSocialProviderMetadata(id)
-      return {
-        id,
-        name: metadata.name,
-        icon: metadata.icon,
-        callbackPath: `/api/auth/callback/${id}`,
-      }
-    })
+function buildProviderResponse(providerIds: readonly string[]) {
+  return providerIds.map((id) => {
+    const metadata = resolveSocialProviderMetadata(id)
+    return {
+      id,
+      name: metadata.name,
+      icon: metadata.icon,
+      callbackPath: `/api/auth/callback/${id}`,
+    }
+  })
 }
 
 type TenantSignUpRequest = {
@@ -69,7 +82,7 @@ type TenantSignUpRequest = {
     name?: string
     slug?: string | null
   }
-  settings?: Array<{ key?: string; value?: unknown }>
+  settings?: Array<{ key?: string, value?: unknown }>
   useSessionAccount?: boolean
 }
 
@@ -112,53 +125,88 @@ export class AuthController {
     private readonly dbAccessor: DbAccessor,
     private readonly systemSettings: SystemSettingService,
     private readonly registration: AuthRegistrationService,
-    private readonly tenantService: TenantService,
+    private readonly memberships: WorkspaceMembershipService,
   ) {}
+
   private readonly gatewayStateSecret = env.AUTH_GATEWAY_STATE_SECRET ?? env.CONFIG_ENCRYPTION_KEY
 
   @AllowPlaceholderTenant()
   @Get('/session')
   @SkipTenantGuard()
   async getSession(@ContextParam() _context: Context) {
-    let tenantContext = getTenantContext()
+    const tenantContext = getTenantContext()
     const authContext = HttpContext.getValue('auth')
 
     if (!authContext?.user || !authContext.session) {
       return null
     }
 
-    if (!tenantContext || isPlaceholderTenantContext(tenantContext)) {
-      const { tenantId } = authContext.user as { tenantId?: string | null }
-      if (tenantId) {
-        try {
-          const aggregate = await this.tenantService.getById(tenantId, { allowPending: true })
-          const isPlaceholder = aggregate.tenant.status !== 'active'
-          const existingRequestedSlug = tenantContext?.requestedSlug ?? null
-          const derivedRequestedSlug = existingRequestedSlug ?? aggregate.tenant.slug ?? null
-          tenantContext = {
-            tenant: aggregate.tenant,
-            isPlaceholder,
-            requestedSlug: derivedRequestedSlug,
-          }
-        } catch {
-          // ignore; fallback to placeholder context if resolution fails
-        }
-      }
-    }
-
-    if (!tenantContext) {
-      return null
-    }
+    const membershipRecords = await this.memberships.listForUser(authContext.user.id)
+    const activeTenantId = (authContext.session as { activeTenantId?: string | null }).activeTenantId ?? null
+    const activeMembership = membershipRecords.find(
+      ({ status, workspace }) => status === 'active' && workspace.id === activeTenantId,
+    )
+    const requestedMembership = tenantContext
+      ? (membershipRecords.find(({ workspace }) => workspace.id === tenantContext.tenant.id) ?? null)
+      : null
 
     return {
       user: authContext.user,
       session: authContext.session,
-      tenant: {
-        isPlaceholder: tenantContext.isPlaceholder,
-        requestedSlug: tenantContext.requestedSlug,
-        ...tenantContext.tenant,
-      },
+      activeWorkspace: activeMembership?.workspace ?? null,
+      requestedWorkspace: tenantContext
+        ? {
+            isPlaceholder: tenantContext.isPlaceholder,
+            requestedSlug: tenantContext.requestedSlug,
+            ...tenantContext.tenant,
+          }
+        : null,
+      requestedMembership: requestedMembership
+        ? {
+            id: requestedMembership.id,
+            role: requestedMembership.role,
+            status: requestedMembership.status,
+          }
+        : null,
+      memberships: membershipRecords,
     }
+  }
+
+  @AllowPlaceholderTenant()
+  @Get('/workspaces')
+  @RequireAuth()
+  @SkipTenantGuard()
+  async listWorkspaces() {
+    const authContext = HttpContext.getValue('auth')
+    if (!authContext?.user) {
+      throw new BizException(ErrorCode.AUTH_UNAUTHORIZED)
+    }
+
+    return { memberships: await this.memberships.listActiveForUser(authContext.user.id) }
+  }
+
+  @AllowPlaceholderTenant()
+  @Post('/workspaces/switch')
+  @RequireAuth()
+  @SkipTenantGuard()
+  async switchWorkspace(@Body() body: { tenantId?: string }) {
+    const tenantId = body?.tenantId?.trim()
+    if (!tenantId) {
+      throw new BizException(ErrorCode.COMMON_BAD_REQUEST, { message: 'A workspace ID is required.' })
+    }
+
+    const authContext = HttpContext.getValue('auth')
+    if (!authContext?.user || !authContext.session) {
+      throw new BizException(ErrorCode.AUTH_UNAUTHORIZED)
+    }
+
+    const membership = await this.memberships.switchActiveWorkspace({
+      sessionId: authContext.session.id,
+      userId: authContext.user.id,
+      tenantId,
+    })
+
+    return { activeWorkspace: membership.workspace, membership }
   }
 
   @AllowPlaceholderTenant()
@@ -175,34 +223,83 @@ export class AuthController {
   @BypassResponseTransform()
   @SkipTenantGuard()
   async getSocialProviders() {
-    const { socialProviders } = await this.systemSettings.getAuthModuleConfig()
-    return { providers: buildProviderResponse(socialProviders) }
+    return { providers: buildProviderResponse(await this.auth.getWebProviderIds()) }
   }
 
+  @AllowPlaceholderTenant()
+  @Get('/native/oauth/complete')
+  @BypassResponseTransform()
+  @SkipTenantGuard()
+  async completeNativeOAuth(@ContextParam() context: Context) {
+    const target = parseNativeOAuthCallbackTarget(new URL(context.req.url))
+    if (!target) {
+      throw new BizException(ErrorCode.COMMON_BAD_REQUEST, {
+        message: 'Native OAuth callback target is invalid.',
+      })
+    }
+
+    try {
+      const auth = await this.auth.getAuth()
+      const result = await auth.api.generateOneTimeToken({ headers: context.req.raw.headers })
+      return this.redirectNativeOAuth(context, buildNativeOAuthCallbackUrl(target, { code: result.token }))
+    }
+    catch (error) {
+      logger.warn('[AuthController] Native OAuth session exchange could not be prepared.', error)
+      return this.redirectNativeOAuth(
+        context,
+        buildNativeOAuthCallbackUrl(target, {
+          error: 'native_session_missing',
+          errorDescription: 'Authentication completed without an active browser session.',
+        }),
+      )
+    }
+  }
+
+  @AllowPlaceholderTenant()
+  @Get('/native/oauth/error')
+  @BypassResponseTransform()
+  @SkipTenantGuard()
+  async failNativeOAuth(@ContextParam() context: Context) {
+    const requestUrl = new URL(context.req.url)
+    const target = parseNativeOAuthCallbackTarget(requestUrl)
+    if (!target) {
+      throw new BizException(ErrorCode.COMMON_BAD_REQUEST, {
+        message: 'Native OAuth callback target is invalid.',
+      })
+    }
+
+    return this.redirectNativeOAuth(context, buildNativeOAuthCallbackUrl(target, readNativeOAuthError(requestUrl)))
+  }
+
+  @AllowPlaceholderTenant()
   @Get('/social/accounts')
-  @Roles(RoleBit.ADMIN)
+  @RequireAuth()
+  @SkipTenantGuard()
   async getSocialAccounts(@ContextParam() context: Context) {
     const auth = await this.auth.getAuth()
     const { headers } = context.req.raw
     const accounts = await auth.api.listUserAccounts({ headers })
-    const { socialProviders } = await this.systemSettings.getAuthModuleConfig()
-    const enabledProviders = new Set(Object.keys(socialProviders))
+    const enabledProviders = new Set(await this.auth.getEnabledProviderIds())
     return {
       accounts: accounts
-        .filter((account) => account.providerId !== 'credential' && enabledProviders.has(account.providerId))
-        .map((account) => this.serializeSocialAccount(account)),
+        .filter(account => account.providerId !== 'credential' && enabledProviders.has(account.providerId))
+        .map(account => this.serializeSocialAccount(account)),
     }
   }
 
+  @AllowPlaceholderTenant()
   @Post('/social/link')
-  @Roles(RoleBit.ADMIN)
+  @RequireAuth()
+  @SkipTenantGuard()
   async linkSocialAccount(@ContextParam() context: Context, @Body() body: LinkSocialAccountRequest) {
     return await this.handleLinkSocialAccount(context, body)
   }
 
   // Compatibility for Better Auth client default path
+  @AllowPlaceholderTenant()
   @Post('/link-social')
-  @Roles(RoleBit.ADMIN)
+  @RequireAuth()
+  @SkipTenantGuard()
   async linkSocialAccountCompat(@ContextParam() context: Context, @Body() body: LinkSocialAccountRequest) {
     return await this.handleLinkSocialAccount(context, body)
   }
@@ -213,8 +310,7 @@ export class AuthController {
       throw new BizException(ErrorCode.COMMON_BAD_REQUEST, { message: '缺少 OAuth Provider 参数' })
     }
 
-    const { socialProviders } = await this.systemSettings.getAuthModuleConfig()
-    if (!socialProviders[provider]) {
+    if (!(await this.auth.isProviderEnabled(provider))) {
       throw new BizException(ErrorCode.COMMON_BAD_REQUEST, { message: '当前未启用该 OAuth Provider' })
     }
 
@@ -244,8 +340,10 @@ export class AuthController {
     return await this.rewriteOAuthState(response, tenantSlug)
   }
 
+  @AllowPlaceholderTenant()
   @Post('/social/unlink')
-  @Roles(RoleBit.ADMIN)
+  @RequireAuth()
+  @SkipTenantGuard()
   async unlinkSocialAccount(@ContextParam() context: Context, @Body() body: UnlinkSocialAccountRequest) {
     const providerId = body?.providerId?.trim()
     if (!providerId) {
@@ -254,22 +352,34 @@ export class AuthController {
 
     const { headers } = context.req.raw
     const auth = await this.auth.getAuth()
-    const { socialProviders } = await this.systemSettings.getAuthModuleConfig()
-    const enabledProviders = new Set(Object.keys(socialProviders))
+    const enabledProviders = new Set(await this.auth.getEnabledProviderIds())
     const allAccounts = await auth.api.listUserAccounts({ headers })
     const linkedProviderAccounts = allAccounts.filter(
-      (account) => account.providerId !== 'credential' && enabledProviders.has(account.providerId),
+      account => account.providerId !== 'credential' && enabledProviders.has(account.providerId),
     )
-    const hasTargetAccount = linkedProviderAccounts.some((account) => account.providerId === providerId)
+    const hasTargetAccount = linkedProviderAccounts.some(account => account.providerId === providerId)
     if (hasTargetAccount && linkedProviderAccounts.length <= 1) {
       throw new BizException(ErrorCode.COMMON_BAD_REQUEST, { message: '至少需要保留一个已绑定的 OAuth Provider' })
+    }
+
+    const requestedAccountId = body?.accountId?.trim()
+    const targetAccount = linkedProviderAccounts.find((account) => {
+      if (account.providerId !== providerId) {
+        return false
+      }
+      if (!requestedAccountId) {
+        return true
+      }
+      return account.accountId === requestedAccountId || account.id === requestedAccountId
+    })
+    if (!targetAccount) {
+      throw new BizException(ErrorCode.COMMON_BAD_REQUEST, { message: '未找到要解绑的 OAuth 账号' })
     }
 
     const result = await auth.api.unlinkAccount({
       headers,
       body: {
-        providerId,
-        accountId: body?.accountId?.trim() || undefined,
+        accountId: targetAccount.id,
       },
       use: [freshSessionMiddleware],
       asResponse: true,
@@ -279,21 +389,22 @@ export class AuthController {
   }
 
   @Get('/permissions/dashboard')
-  @Roles(RoleBit.ADMIN)
+  @TenantRoles('admin')
   checkDashboardPermission() {
     return { allowed: true }
   }
 
   @Get('/permissions/superadmin')
-  @Roles(RoleBit.SUPERADMIN)
+  @PlatformRoles('superadmin')
   checkSuperAdminPermission() {
     return { allowed: true }
   }
 
   @AllowPlaceholderTenant()
+  @SkipTenantGuard()
   @Post('/sign-in/email')
-  async signInEmail(@ContextParam() context: Context, @Body() body: { email: string; password: string }) {
-    const email = body.email.trim()
+  async signInEmail(@ContextParam() context: Context, @Body() body: { email: string, password: string }) {
+    const email = body.email.trim().toLowerCase()
     if (email.length === 0) {
       throw new BizException(ErrorCode.COMMON_BAD_REQUEST, { message: '邮箱不能为空' })
     }
@@ -327,7 +438,10 @@ export class AuthController {
     return response
   }
 
+  // SkipTenantGuard: the mobile login broker host resolves to no tenant at all,
+  // and AllowPlaceholderTenant alone cannot rescue a missing tenant context.
   @AllowPlaceholderTenant()
+  @SkipTenantGuard()
   @Post('/social')
   async signInSocial(@ContextParam() context: Context, @Body() body: SocialSignInRequest) {
     return await this.handleSocialSignIn(context, body)
@@ -335,6 +449,7 @@ export class AuthController {
 
   // Compatibility for Better Auth client default path
   @AllowPlaceholderTenant()
+  @SkipTenantGuard()
   @Post('/sign-in/social')
   async signInSocialCompat(@ContextParam() context: Context, @Body() body: SocialSignInRequest) {
     return await this.handleSocialSignIn(context, body)
@@ -348,12 +463,16 @@ export class AuthController {
 
     const { headers } = context.req.raw
     const tenantContext = getTenantContext()
-    const tenantSlug = tenantContext?.requestedSlug ?? tenantContext?.tenant?.slug ?? null
+    let tenantSlug = tenantContext?.requestedSlug ?? tenantContext?.tenant?.slug ?? null
+    if (!tenantSlug && (await this.auth.isBrokerRequest())) {
+      // The broker host has no tenant context; without this marker the gateway
+      // would bounce the OAuth callback to the bare base domain and the broker
+      // instance would never see it.
+      tenantSlug = MOBILE_AUTH_BROKER_SLUG
+    }
 
-    // Only allow auto sign-up on real tenants (not placeholder)
-    // On placeholder tenant, users must explicitly register first
-    const isRealTenant = tenantContext && !isPlaceholderTenantContext(tenantContext)
-    const shouldAllowSignUp = body.requestSignUp ?? isRealTenant
+    // Identity registration is global and does not create a workspace membership.
+    const shouldAllowSignUp = body.requestSignUp ?? true
 
     const auth = await this.auth.getAuth()
     const response = await auth.api.signInSocial({
@@ -410,7 +529,7 @@ export class AuthController {
             }
           : undefined,
         settings: body.settings?.filter(
-          (s): s is { key: string; value: unknown } => typeof s.key === 'string' && s.key.length > 0,
+          (s): s is { key: string, value: unknown } => typeof s.key === 'string' && s.key.length > 0,
         ),
         useSessionAccount,
       },
@@ -425,7 +544,7 @@ export class AuthController {
   }
 
   @Get('/admin-only')
-  @Roles(RoleBit.ADMIN)
+  @TenantRoles('admin')
   async adminOnly(@ContextParam() _context: Context) {
     return { ok: true }
   }
@@ -474,8 +593,53 @@ export class AuthController {
     return await this.auth.handler(context)
   }
 
+  /**
+   * Apple returns its web authorization response with `response_mode=form_post`.
+   * The gateway state therefore has to be unwrapped in the request body instead
+   * of by issuing a redirect, which would discard the one-time authorization code.
+   */
   @AllowPlaceholderTenant()
   @SkipTenantGuard()
+  @Post('/callback/*')
+  async callbackPost(@ContextParam() context: Context) {
+    const request = context.req.raw
+    const contentType = request.headers.get('content-type') ?? ''
+    if (!contentType.includes('application/x-www-form-urlencoded') || !this.gatewayStateSecret) {
+      return await this.auth.handler(context)
+    }
+
+    const formData = await request.clone().formData()
+    const wrappedState = formData.get('state')
+    if (typeof wrappedState !== 'string') {
+      return await this.auth.handler(context)
+    }
+    const decoded = decodeGatewayState(wrappedState, { secret: this.gatewayStateSecret })
+    if (!decoded?.innerState) {
+      return await this.auth.handler(context)
+    }
+
+    const body = new URLSearchParams()
+    for (const [key, value] of formData.entries()) {
+      if (typeof value === 'string') {
+        body.append(key, key === 'state' ? decoded.innerState : value)
+      }
+    }
+    body.append('gatewayState', wrappedState)
+
+    const headers = new Headers(request.headers)
+    headers.delete('content-length')
+    return await this.auth.handleRequest(
+      new Request(request.url, {
+        body,
+        headers,
+        method: request.method,
+      }),
+    )
+  }
+
+  @AllowPlaceholderTenant()
+  @SkipTenantGuard()
+  @BypassResponseTransform()
   @Get('/*')
   async passthroughGet(@ContextParam() context: Context) {
     return await this.auth.handler(context)
@@ -483,6 +647,7 @@ export class AuthController {
 
   @AllowPlaceholderTenant()
   @SkipTenantGuard()
+  @BypassResponseTransform()
   @Post('/*')
   async passthroughPost(@ContextParam() context: Context) {
     return await this.auth.handler(context)
@@ -503,12 +668,20 @@ export class AuthController {
         throw new BizException(ErrorCode.COMMON_BAD_REQUEST, { message: '回调地址必须使用 http 或 https 协议' })
       }
       return parsed.toString()
-    } catch (error) {
+    }
+    catch (error) {
       if (error instanceof BizException) {
         throw error
       }
       throw new BizException(ErrorCode.COMMON_BAD_REQUEST, { message: '回调地址格式不正确' })
     }
+  }
+
+  private redirectNativeOAuth(context: Context, location: string): Response {
+    const response = context.redirect(location, 302)
+    response.headers.set('cache-control', 'no-store')
+    response.headers.set('pragma', 'no-cache')
+    return response
   }
 
   private serializeSocialAccount(account: {
@@ -550,7 +723,8 @@ export class AuthController {
       if (buffer.byteLength > 0) {
         text = new TextDecoder().decode(buffer)
       }
-    } catch {
+    }
+    catch {
       text = null
     }
 
@@ -558,7 +732,8 @@ export class AuthController {
       try {
         payload = JSON.parse(text)
         isJson = true
-      } catch {
+      }
+      catch {
         payload = text
       }
     }
@@ -569,8 +744,8 @@ export class AuthController {
       name: tenant.name,
     }
 
-    const responseBody =
-      isJson && payload && typeof payload === 'object' && !Array.isArray(payload)
+    const responseBody
+      = isJson && payload && typeof payload === 'object' && !Array.isArray(payload)
         ? {
             ...(payload as Record<string, unknown>),
             tenant: tenantPayload,
@@ -599,63 +774,57 @@ export class AuthController {
       return response
     }
 
-    const location = response.headers.get('location')
-    if (location) {
-      const wrappedLocation = this.wrapGatewayState(location, tenantSlug)
-      if (wrappedLocation !== location) {
-        const headers = new Headers()
-        response.headers.forEach((value, key) => {
-          headers.append(key, value)
-        })
-        headers.set('location', wrappedLocation)
-        return new Response(response.body, {
-          status: response.status,
-          statusText: response.statusText,
-          headers,
-        })
-      }
-    }
-
-    const contentType = response.headers.get('content-type') ?? ''
-    if (!contentType.includes('application/json')) {
-      return response
-    }
-
-    const clone = response.clone()
-    let payload: unknown
-    try {
-      payload = await clone.json()
-    } catch {
-      return response
-    }
-
-    if (!payload || typeof payload !== 'object') {
-      return response
-    }
-
-    const payloadRecord = payload as Record<string, unknown>
-    const url = typeof payloadRecord.url === 'string' ? payloadRecord.url : null
-    if (!url) {
-      return response
-    }
-
-    const wrappedUrl = this.wrapGatewayState(url, tenantSlug)
-    if (wrappedUrl === url) {
-      return response
-    }
-
+    // Better Auth's signInSocial can return a `location` header and a JSON body
+    // with a `url` field on the *same* response (e.g. when the client doesn't
+    // pass disableRedirect). Both carry the OAuth authorize URL independently,
+    // so both need the state wrapped or the client SDK falls back to whichever
+    // one didn't get rewritten.
     const headers = new Headers()
     response.headers.forEach((value, key) => {
       headers.append(key, value)
     })
-    headers.set('content-type', 'application/json; charset=utf-8')
 
-    const nextPayload = {
-      ...payloadRecord,
-      url: wrappedUrl,
+    let bodyChanged = false
+    let body: BodyInit | null = response.body
+
+    const location = response.headers.get('location')
+    if (location) {
+      const wrappedLocation = this.wrapGatewayState(location, tenantSlug)
+      if (wrappedLocation !== location) {
+        headers.set('location', wrappedLocation)
+      }
     }
 
-    return new Response(JSON.stringify(nextPayload), {
+    const contentType = response.headers.get('content-type') ?? ''
+    if (contentType.includes('application/json')) {
+      const clone = response.clone()
+      let payload: unknown
+      try {
+        payload = await clone.json()
+      }
+      catch {
+        payload = null
+      }
+
+      if (payload && typeof payload === 'object') {
+        const payloadRecord = payload as Record<string, unknown>
+        const url = typeof payloadRecord.url === 'string' ? payloadRecord.url : null
+        if (url) {
+          const wrappedUrl = this.wrapGatewayState(url, tenantSlug)
+          if (wrappedUrl !== url) {
+            headers.set('content-type', 'application/json; charset=utf-8')
+            body = JSON.stringify({ ...payloadRecord, url: wrappedUrl })
+            bodyChanged = true
+          }
+        }
+      }
+    }
+
+    if (!bodyChanged && headers.get('location') === location) {
+      return response
+    }
+
+    return new Response(body, {
       status: response.status,
       statusText: response.statusText,
       headers,
@@ -671,6 +840,7 @@ export class AuthController {
       const parsed = new URL(url)
       const state = parsed.searchParams.get('state')
       if (!state) {
+        logger.error(`[AuthController] No state param found on OAuth redirect url=${url}, skipping gateway wrap`)
         return url
       }
 
@@ -681,7 +851,9 @@ export class AuthController {
       })
       parsed.searchParams.set('state', wrapped)
       return parsed.toString()
-    } catch {
+    }
+    catch (error) {
+      logger.error(`[AuthController] Failed to wrap OAuth gateway state for url=${url}`, error)
       return url
     }
   }

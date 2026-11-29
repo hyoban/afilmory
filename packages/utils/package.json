@@ -5,14 +5,15 @@
   "private": true,
   "exports": {
     ".": "./src/index.ts",
+    "./escape-json-for-script": "./src/escape-json-for-script.ts",
     "./*": "./src/*"
   },
   "dependencies": {
     "@afilmory/typing": "workspace:*",
     "clsx": "^2.1.1",
-    "tailwind-merge": "^3.6.0"
+    "tailwind-merge": "^3.7.0"
   },
   "devDependencies": {
-    "motion": "12.38.0"
+    "motion": "14.2.0"
   }
 }

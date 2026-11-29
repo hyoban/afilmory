@@ -1,0 +1,49 @@
+# dependencies
+node_modules/
+
+# Expo
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+
+# Native
+.kotlin/
+*.orig.*
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+
+# Metro
+.metro-health-check*
+
+# debug
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+
+# macOS
+.DS_Store
+*.pem
+
+# local env files
+.env*.local
+
+# typescript
+*.tsbuildinfo
+
+# generated native folders
+/ios
+/android
+/Afilmory/Resources/Locales/
+
+# APNs sandbox verification derived data
+.derived-apns-sandbox/
+
+# Offline UI catalog output
+.ui-catalog/
+
+# Generated binary assets (scripts/prepare-assets.sh)
+Afilmory/Fixtures/Media/
